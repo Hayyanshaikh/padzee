@@ -1,8 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { BrowserRouter, Link, Route, Routes, useNavigate, useParams } from 'react-router-dom'
-import { EditorContent, useEditor } from '@tiptap/react'
+import { EditorContent, useEditor, type Editor } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Underline from '@tiptap/extension-underline'
 import LinkExtension from '@tiptap/extension-link'
@@ -15,6 +15,22 @@ import { AlignCenter, AlignLeft, AlignRight, Bold, Check, ChevronDown, Code2, Co
 type Note = { id: string; createdAt?: string; title: string; content: string; slug: string; legacySlugs?: string[]; lockMode: 'editor' | 'viewer'; ownerToken?: string; isDraft?: boolean }
 const API = 'https://6781237b85151f714b098b06.mockapi.io/api/v1/public-notes'
 const OWNER_TOKEN_KEY = 'padzee-owner-token'
+const THEME_KEY = 'padzee-theme'
+// Module-level so useEditor sees a stable reference and does not reapply options on every render.
+const EDITOR_PROPS = { attributes: { class: 'padzee-prose focus:outline-none', 'aria-label': 'Note content', spellcheck: 'true' } }
+type PendingSave = { id: string; version: number; title: string; content: string; slug: string; legacySlugs: string[]; lockMode: Note['lockMode']; ownerToken?: string }
+const themeListeners = new Set<() => void>()
+function isDarkTheme() { return document.documentElement.classList.contains('dark') }
+function subscribeToTheme(listener: () => void) {
+  themeListeners.add(listener)
+  return () => { themeListeners.delete(listener) }
+}
+function setDarkTheme(dark: boolean) {
+  document.documentElement.classList.toggle('dark', dark)
+  document.documentElement.classList.toggle('light', !dark)
+  try { window.localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light') } catch { /* Storage may be blocked; the theme still applies for this page. */ }
+  themeListeners.forEach(listener => listener())
+}
 
 function getOwnerToken() {
   const existing = window.localStorage.getItem(OWNER_TOKEN_KEY)
@@ -47,6 +63,17 @@ function uniqueSlug(title: string, reserved: Set<string>, currentSlug?: string) 
   while (reserved.has(`${base}-${suffix}`)) suffix += 1
   return `${base}-${suffix}`
 }
+function NoteEditorSkeleton() {
+  return <div className="note-skeleton" role="status" aria-label="Loading note">
+    <div className="note-skeleton-body" aria-hidden="true">
+      <span className="note-skeleton-bar is-title" />
+      <span className="note-skeleton-bar" />
+      <span className="note-skeleton-bar is-medium" />
+      <span className="note-skeleton-bar is-short" />
+    </div>
+  </div>
+}
+
 function dateLabel(date?: string) { return date ? new Date(date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : 'Just now' }
 
 function Padzee() {
@@ -61,7 +88,7 @@ function Padzee() {
   const [saveError, setSaveError] = useState('')
   const [savedAt, setSavedAt] = useState<Date | null>(null)
   const [title, setTitle] = useState('')
-  const [dark, setDark] = useState(false)
+  const dark = useSyncExternalStore(subscribeToTheme, isDarkTheme, () => false)
   const [query, setQuery] = useState('')
   const [toast, setToast] = useState('')
   const [shareOpen, setShareOpen] = useState(false)
@@ -84,14 +111,17 @@ function Padzee() {
   const editVersion = useRef(0)
   const savedVersion = useRef(0)
   const editorSyncing = useRef(false)
-  const editorSyncVersion = useRef(0)
   const pendingSaveCount = useRef(0)
   const saveQueue = useRef<Promise<void>>(Promise.resolve())
+  const queuedSave = useRef<{ id: string; version: number } | null>(null)
+  const unsavedEdits = useRef(new Map<string, PendingSave>())
+  const editorRef = useRef<Editor | null>(null)
+  const navigateRef = useRef(navigate)
   const isViewer = note?.lockMode === 'viewer'
-  const isReadOnly = isViewer || sharePreparing || Boolean(note?.isDraft && saving)
+  const isReadOnly = isViewer || sharePreparing || loading || Boolean(note?.isDraft && saving)
 
   const extensions = useMemo(() => [StarterKit.configure({ link: false, underline: false }), Underline, TextStyle, Color, Highlight.configure({ multicolor: true }), LinkExtension.configure({ openOnClick: false, autolink: true, HTMLAttributes: { rel: 'noopener noreferrer', target: '_blank' } }), TextAlign.configure({ types: ['heading', 'paragraph'] })], [])
-  const editor = useEditor({ extensions, content: '', editable: false, immediatelyRender: false, editorProps: { attributes: { class: 'padzee-prose focus:outline-none', 'aria-label': 'Note content', spellcheck: 'true' } }, onUpdate: ({ editor: instance }) => {
+  const editor = useEditor({ extensions, content: '', editable: false, immediatelyRender: false, editorProps: EDITOR_PROPS, onUpdate: ({ editor: instance }) => {
     const active = currentNote.current
     if (!active || active.lockMode === 'viewer' || editorSyncing.current) return
     const content = instance.getHTML()
@@ -103,29 +133,100 @@ function Padzee() {
   } })
 
   const showToast = useCallback((message: string) => { setToast(message); window.setTimeout(() => setToast(''), 2400) }, [])
+  // Snapshots the note's own state at call time so a queued PUT always writes the note it was scheduled for.
+  const saveSnapshot = useCallback((id: string): Promise<boolean> => {
+    const active = currentNote.current
+    if (!active || active.id !== id || active.isDraft || active.lockMode === 'viewer') return Promise.resolve(false)
+    const version = editVersion.current
+    if (version <= savedVersion.current) return Promise.resolve(true)
+    const snapshot: PendingSave = {
+      id,
+      version,
+      title: active.title.trim() || 'Untitled Note',
+      content: active.content,
+      slug: active.slug,
+      legacySlugs: Array.from(new Set([...(active.legacySlugs || []), ...(persistedSlug.current && persistedSlug.current !== active.slug ? [persistedSlug.current] : [])])),
+      lockMode: active.lockMode,
+      ownerToken: active.ownerToken,
+    }
+    queuedSave.current = { id, version }
+    pendingSaveCount.current += 1
+    setSaving(true)
+    setSaveError('')
+
+    const write = saveQueue.current.then(async () => {
+      try {
+        const updated = await request<Partial<Note>>(`${API}/${id}`, { method: 'PUT', body: JSON.stringify({ title: snapshot.title, content: snapshot.content, slug: snapshot.slug, legacySlugs: snapshot.legacySlugs, lockMode: snapshot.lockMode, ownerToken: snapshot.ownerToken }) })
+        const confirmed = updated.title === snapshot.title && updated.content === snapshot.content ? updated : await request<Partial<Note>>(`${API}/${id}`)
+        if (confirmed.title !== snapshot.title || confirmed.content !== snapshot.content) throw new Error('The latest note content was not confirmed.')
+      } catch {
+        unsavedEdits.current.set(id, snapshot)
+        if (queuedSave.current?.id === id && queuedSave.current.version === version) queuedSave.current = null
+        if (currentNote.current?.id === id) setSaveError('Could not save. Your changes are still here.')
+        return false
+      }
+      unsavedEdits.current.delete(id)
+      snapshot.legacySlugs.forEach(oldSlug => reservedSlugs.current.add(oldSlug))
+      reservedSlugs.current.add(snapshot.slug)
+      setNotes(existing => existing.map(item => item.id === id ? { ...item, title: snapshot.title, content: snapshot.content, slug: snapshot.slug, legacySlugs: snapshot.legacySlugs, lockMode: snapshot.lockMode } : item))
+      const latest = currentNote.current
+      if (latest?.id === id) {
+        persistedSlug.current = snapshot.slug
+        savedVersion.current = Math.max(savedVersion.current, version)
+        currentNote.current = { ...latest, legacySlugs: snapshot.legacySlugs }
+        setNote(currentNote.current)
+        setSavedAt(new Date())
+        setSaveError('')
+        if (latest.slug === snapshot.slug && window.location.pathname !== `/note/${snapshot.slug}`) {
+          navigateRef.current(`/note/${snapshot.slug}`, { replace: true })
+        }
+      }
+      return true
+    })
+    saveQueue.current = write.then(() => undefined, () => undefined)
+    return write.finally(() => {
+      pendingSaveCount.current = Math.max(0, pendingSaveCount.current - 1)
+      setSaving(pendingSaveCount.current > 0)
+    })
+  }, [])
+
+  // Persists the current note's unsaved edits immediately, without waiting for the debounce timer.
+  const flushPendingSave = useCallback(() => {
+    if (timer.current) { clearTimeout(timer.current); timer.current = null }
+    const active = currentNote.current
+    if (!active || active.isDraft || active.lockMode === 'viewer' || editVersion.current <= savedVersion.current) return
+    if (queuedSave.current?.id === active.id && queuedSave.current.version === editVersion.current) return
+    void saveSnapshot(active.id)
+  }, [saveSnapshot])
+
+  const scheduleSave = useCallback(() => {
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = setTimeout(flushPendingSave, 750)
+  }, [flushPendingSave])
+
+  const syncEditorContent = useCallback((content: string) => {
+    const instance = editorRef.current
+    if (!instance || instance.getHTML() === content) return
+    editorSyncing.current = true
+    instance.chain().setMeta('addToHistory', false).setContent(content, { emitUpdate: false }).run()
+    editorSyncing.current = false
+  }, [])
+
   const updateCurrent = useCallback((next: Note | null, nextTitle = '') => {
     if (currentNote.current?.id !== next?.id) {
-      if (timer.current) clearTimeout(timer.current)
+      flushPendingSave()
       editVersion.current = 0
       savedVersion.current = 0
-      setSaving(false)
+      setSaving(pendingSaveCount.current > 0)
     }
     currentNote.current = next
     persistedSlug.current = next?.slug || ''
     titleRef.current = nextTitle
     setNote(next)
     setTitle(nextTitle)
-    if (editor) {
-      editor.setEditable(Boolean(next && next.lockMode !== 'viewer'))
-      const content = next?.content || ''
-      if (editor.getHTML() !== content) {
-        const syncVersion = ++editorSyncVersion.current
-        editorSyncing.current = true
-        editor.commands.setContent(content, { emitUpdate: false })
-        window.requestAnimationFrame(() => { if (editorSyncVersion.current === syncVersion) editorSyncing.current = false })
-      }
-    }
-  }, [editor])
+    editorRef.current?.setEditable(Boolean(next && next.lockMode !== 'viewer'), false)
+    syncEditorContent(next?.content || '')
+  }, [flushPendingSave, syncEditorContent])
 
   const discardDraft = useCallback(() => {
     const draft = currentNote.current
@@ -147,74 +248,6 @@ function Padzee() {
     if (currentNote.current?.isDraft && !discardDraft()) event.preventDefault()
   }, [discardDraft])
 
-  const saveSnapshot = useCallback((id: string): Promise<boolean> => {
-    const active = currentNote.current
-    if (!active || active.id !== id || active.isDraft) return Promise.resolve(false)
-    if (editVersion.current <= savedVersion.current) return Promise.resolve(true)
-    pendingSaveCount.current += 1
-    setSaving(true)
-    setSaveError('')
-
-    const write = saveQueue.current.then(async () => {
-      const live = currentNote.current
-      if (!live || live.id !== id || live.isDraft) return false
-      const version = editVersion.current
-      if (version <= savedVersion.current) return true
-      if (editorSyncing.current) await new Promise<void>(resolve => window.requestAnimationFrame(() => resolve()))
-      if (editorSyncing.current) return false
-      const content = editor ? editor.getHTML() : live.content
-      if (!hasMeaningfulContent(content)) {
-        if (currentNote.current?.id === id) setSaveError('Your empty changes were not saved. Add content and try again.')
-        return false
-      }
-      const nextTitle = titleRef.current.trim() || 'Untitled Note'
-      const slug = live.slug
-      const lockMode = live.lockMode
-      const legacySlugs = Array.from(new Set([...(live.legacySlugs || []), ...(persistedSlug.current && persistedSlug.current !== slug ? [persistedSlug.current] : [])]))
-      try {
-        const updated = await request<Partial<Note>>(`${API}/${id}`, { method: 'PUT', body: JSON.stringify({ title: nextTitle, content, slug, legacySlugs, lockMode, ownerToken: live.ownerToken }) })
-        const confirmed = updated.title === nextTitle && updated.content === content ? updated : await request<Partial<Note>>(`${API}/${id}`)
-        if (confirmed.title !== nextTitle || confirmed.content !== content) throw new Error('The latest note content was not confirmed.')
-        reservedSlugs.current.add(slug)
-        legacySlugs.forEach(oldSlug => reservedSlugs.current.add(oldSlug))
-        if (currentNote.current?.id === id) {
-          persistedSlug.current = slug
-          savedVersion.current = Math.max(savedVersion.current, version)
-          setSavedAt(new Date())
-          setSaveError('')
-          const saved: Note = { ...live, ...updated, id, title: nextTitle, content, slug, legacySlugs, lockMode, ownerToken: live.ownerToken, isDraft: false }
-          if (editVersion.current === version) {
-            currentNote.current = saved
-            setNote(saved)
-            setTitle(nextTitle)
-          }
-          const latest = currentNote.current
-          setNotes(existing => existing.map(item => item.id === id ? {
-            ...saved,
-            ...(latest?.id === id && editVersion.current !== version ? { title: latest.title, content: latest.content, slug: latest.slug, lockMode: latest.lockMode } : {}),
-          } : item))
-          return editVersion.current <= savedVersion.current
-        }
-        return false
-      } catch {
-        if (currentNote.current?.id === id) setSaveError('Could not save. Your changes are still here.')
-        return false
-      }
-    })
-    saveQueue.current = write.then(() => undefined, () => undefined)
-    return write.finally(() => {
-      pendingSaveCount.current = Math.max(0, pendingSaveCount.current - 1)
-      if (currentNote.current?.id === id) setSaving(pendingSaveCount.current > 0)
-    })
-  }, [editor])
-
-  const scheduleSave = useCallback(() => {
-    if (timer.current) clearTimeout(timer.current)
-    const active = currentNote.current
-    if (!active || active.isDraft || active.lockMode === 'viewer' || editVersion.current <= savedVersion.current) return
-    timer.current = setTimeout(() => { void saveSnapshot(active.id) }, 750)
-  }, [saveSnapshot])
-
   useEffect(() => {
     try {
       setOwnerToken(getOwnerToken())
@@ -226,11 +259,16 @@ function Padzee() {
 
   useEffect(() => {
     if (!ownerToken) return
+    const active = currentNote.current
+    // The URL already points at the note in memory (for example after our own save renamed its slug), so keep its editor state.
+    if (slug && active && !active.isDraft && active.slug === slug) { setLoading(false); return }
+    if (!slug && active?.isDraft) { setLoading(false); return }
     let cancelled = false
-    if (!slug && currentNote.current?.isDraft) { setLoading(false); return () => { cancelled = true } }
     setLoading(true); setSaveError('')
-    const versionAtLoad = editVersion.current
     const loadNotes = async () => {
+      // Wait for in-flight saves so the fetched record reflects everything the user already typed.
+      await saveQueue.current
+      if (cancelled) return
       const [data, matchingSlug] = await Promise.all([
         request<Note[]>(API),
         slug ? request<Note[]>(`${API}?slug=${encodeURIComponent(slug)}`) : Promise.resolve([] as Note[]),
@@ -255,23 +293,30 @@ function Padzee() {
         setSavedAt(null)
         return
       }
+      if (activeBeforeLoad?.id === found.id && editVersion.current > savedVersion.current) {
+        scheduleSave()
+        return
+      }
       const listedMatch = data.find(item => item.id === found.id)
       const remoteContent = hasMeaningfulContent(found.content) ? found.content : listedMatch?.content || found.content || ''
-      const preserveLocal = activeBeforeLoad?.id === found.id && (
-        editVersion.current !== versionAtLoad || (!hasMeaningfulContent(remoteContent) && hasMeaningfulContent(activeBeforeLoad.content))
-      )
+      const unsaved = unsavedEdits.current.get(found.id)
       const resolved: Note = {
         ...found,
-        title: preserveLocal ? activeBeforeLoad.title : found.title || listedMatch?.title || 'Untitled Note',
-        content: preserveLocal ? activeBeforeLoad.content : remoteContent,
-        slug: preserveLocal ? activeBeforeLoad.slug : found.slug,
-        lockMode: preserveLocal ? activeBeforeLoad.lockMode : found.lockMode,
-        legacySlugs: preserveLocal ? activeBeforeLoad.legacySlugs : found.legacySlugs,
+        title: unsaved?.title ?? (found.title || listedMatch?.title || 'Untitled Note'),
+        content: unsaved?.content ?? remoteContent,
+        slug: unsaved?.slug ?? found.slug,
+        legacySlugs: unsaved?.legacySlugs ?? found.legacySlugs,
+        lockMode: unsaved?.lockMode ?? found.lockMode,
         ownerToken: found.ownerToken || activeBeforeLoad?.ownerToken,
         isDraft: false,
       }
       updateCurrent(resolved, resolved.title)
-      savedVersion.current = preserveLocal ? versionAtLoad : editVersion.current
+      if (unsaved) {
+        editVersion.current = savedVersion.current + 1
+        scheduleSave()
+      } else {
+        savedVersion.current = editVersion.current
+      }
       setSavedAt(new Date(found.createdAt || Date.now()))
     }
     loadNotes().catch(() => {
@@ -280,12 +325,15 @@ function Padzee() {
         setSaveError('We couldn’t load your notes. Check your connection and try again.')
       }
     }).finally(() => { if (!cancelled) setLoading(false) })
-    return () => { cancelled = true; if (timer.current) clearTimeout(timer.current) }
-  }, [slug, ownerToken, updateCurrent])
+    return () => { cancelled = true; flushPendingSave() }
+  }, [slug, ownerToken, updateCurrent, flushPendingSave, scheduleSave])
 
-  useEffect(() => { if (editor && note) { editor.setEditable(!isReadOnly); const content = note.content || ''; if (editor.getHTML() !== content) { const syncVersion = ++editorSyncVersion.current; editorSyncing.current = true; editor.commands.setContent(content, { emitUpdate: false }); window.requestAnimationFrame(() => { if (editorSyncVersion.current === syncVersion) editorSyncing.current = false }) } } }, [editor, note?.id, note?.lockMode, note?.isDraft, isReadOnly])
-  useEffect(() => { document.documentElement.classList.toggle('dark', dark); document.documentElement.classList.toggle('light', !dark) }, [dark])
-  useEffect(() => { if (note && !note.isDraft && note.lockMode !== 'viewer') scheduleSave() }, [title])
+  useEffect(() => { navigateRef.current = navigate }, [navigate])
+  useEffect(() => {
+    editorRef.current = editor
+    if (editor) syncEditorContent(currentNote.current?.content || '')
+  }, [editor, syncEditorContent])
+  useEffect(() => { if (editor && note) editor.setEditable(!isReadOnly, false) }, [editor, note, isReadOnly])
   useEffect(() => {
     if (!note?.isDraft) return
     const warnBeforeLeaving = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
@@ -396,7 +444,7 @@ function Padzee() {
     const deleted = note
     try {
       await request(`${API}/${note.id}`, { method: 'DELETE' })
-      setNotes(prev => prev.filter(item => item.id !== deleted.id)); updateCurrent(null, ''); navigate('/'); showToast('Note deleted')
+      unsavedEdits.current.delete(deleted.id); savedVersion.current = editVersion.current; setNotes(prev => prev.filter(item => item.id !== deleted.id)); updateCurrent(null, ''); navigate('/'); showToast('Note deleted')
     } catch { setSaveError('Could not delete this note. Please try again.') }
   }
 
@@ -556,6 +604,8 @@ function Padzee() {
       await request(`${API}/${item.id}`, { method: 'DELETE' })
       setNotes(existing => existing.filter(noteItem => noteItem.id !== item.id))
       if (currentNote.current?.id === item.id) {
+        unsavedEdits.current.delete(item.id)
+        savedVersion.current = editVersion.current
         updateCurrent(null, '')
         navigate('/')
       }
@@ -571,7 +621,7 @@ function Padzee() {
     if (!note) return
     const next = { ...note, lockMode: value }
     currentNote.current = next; setNote(next)
-    if (editor) editor.setEditable(value === 'editor' && !saving && !sharePreparing)
+    if (editor) editor.setEditable(value === 'editor' && !saving && !sharePreparing, false)
     editVersion.current += 1
     if (!note.isDraft) void saveSnapshot(note.id)
   }
@@ -594,8 +644,7 @@ function Padzee() {
   const words = (editor?.getText() || '').trim().split(/\s+/).filter(Boolean).length
   const chars = (editor?.getText() || '').length
 
-  if (loading) return <main className="app-loading"><div className="loading-mark"><span /></div><p>Opening your notebook…</p></main>
-  if (slug && !note) return <main className="not-found"><div className="brand-mark"><span /></div><p className="eyebrow">PADZEE / NOTE NOT FOUND</p><h1>This page is a blank.</h1><p>The note may have been deleted, or the link may be incorrect.</p><Link className="primary-button" to="/">Back to Padzee</Link></main>
+  if (slug && !note && !loading) return <main className="not-found"><div className="brand-mark"><span /></div><p className="eyebrow">PADZEE / NOTE NOT FOUND</p><h1>This page is a blank.</h1><p>The note may have been deleted, or the link may be incorrect.</p><Link className="primary-button" to="/">Back to Padzee</Link></main>
 
   return <div className="app-shell">
     {mobileSidebarOpen && <button type="button" className="sidebar-backdrop" aria-label="Close sidebar" onClick={() => setMobileSidebarOpen(false)} />}
@@ -610,11 +659,11 @@ function Padzee() {
       <div className="sidebar-bottom"><div className="storage-card"><div className="storage-icon"><Sparkles size={16} /></div><div><strong>A little space to think.</strong><p>Your notes, just as you left them.</p></div></div><div className="profile-row"><span className="avatar">P</span><span className="profile-info"><strong>My workspace</strong><small>Personal space</small></span><Settings2 size={16} aria-hidden="true" /></div></div>
     </aside>
     <main className="workspace">
-      <header className="topbar"><div className="breadcrumbs"><button type="button" className="mobile-sidebar-toggle" aria-label="Open notes sidebar" aria-expanded={mobileSidebarOpen} onClick={() => setMobileSidebarOpen(true)}><Menu size={18} /></button><Link to="/" onClick={event => { guardDraftNavigation(event); if (!event.defaultPrevented) setMobileSidebarOpen(false) }}>My notes</Link><span className="crumb-slash">/</span><span className="crumb-current">{note ? (title || 'Untitled Note') : 'Your notebook'}</span></div><div className="top-actions"><div className={`save-status ${saving ? 'is-saving' : ''} ${saveError ? 'has-error' : ''}`} aria-live="polite">{saving ? <LoaderCircle size={14} className="spin" /> : saveError ? <span className="status-dot error-dot" /> : note?.isDraft || isDirty ? <span className="status-dot" /> : <Check size={14} />}<span>{saving ? 'Saving' : saveError ? 'Not saved' : note?.isDraft ? 'Unsaved draft' : isDirty ? 'Unsaved changes' : savedAt ? 'Saved' : 'All changes saved'}</span></div><span className="top-divider" />{note?.isDraft && <button className="save-note-button" onClick={() => void saveDraft()} disabled={saving || !ownerToken}>{saving ? 'Saving…' : 'Save'}</button>}<button className="icon-button theme-button" aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setDark(!dark)}>{dark ? <Sun /> : <Moon />}</button>{note && <>{!note.isDraft && <button className="share-button" onClick={copyLink} disabled={saving || sharePreparing}><Share2 size={15} /><span>Share</span></button>}<button className="icon-button delete-button" aria-label="Delete note" onClick={deleteNote}><Trash2 /></button></>}</div></header>
+      <header className="topbar"><div className="breadcrumbs"><button type="button" className="mobile-sidebar-toggle" aria-label="Open notes sidebar" aria-expanded={mobileSidebarOpen} onClick={() => setMobileSidebarOpen(true)}><Menu size={18} /></button><Link to="/" onClick={event => { guardDraftNavigation(event); if (!event.defaultPrevented) setMobileSidebarOpen(false) }}>My notes</Link><span className="crumb-slash">/</span><span className="crumb-current">{loading ? 'Loading…' : note ? (title || 'Untitled Note') : 'Your notebook'}</span></div><div className="top-actions"><div className={`save-status ${saving ? 'is-saving' : ''} ${saveError ? 'has-error' : ''}`} aria-live="polite">{saving ? <LoaderCircle size={14} className="spin" /> : saveError ? <span className="status-dot error-dot" /> : note?.isDraft || isDirty ? <span className="status-dot" /> : <Check size={14} />}<span>{saving ? 'Saving' : saveError ? 'Not saved' : note?.isDraft ? 'Unsaved draft' : isDirty ? 'Unsaved changes' : savedAt ? 'Saved' : 'All changes saved'}</span></div><span className="top-divider" />{note?.isDraft && <button className="save-note-button" onClick={() => void saveDraft()} disabled={saving || !ownerToken}>{saving ? 'Saving…' : 'Save'}</button>}<button className="icon-button theme-button" aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'} onClick={() => setDarkTheme(!dark)}>{dark ? <Sun /> : <Moon />}</button>{note && <>{!note.isDraft && <button className="share-button" onClick={copyLink} disabled={saving || sharePreparing || loading}><Share2 size={15} /><span>Share</span></button>}<button className="icon-button delete-button" aria-label="Delete note" onClick={deleteNote} disabled={loading}><Trash2 /></button></>}</div></header>
       {saveError && <div className="error-banner" role="alert"><span>{saveError}</span><button onClick={() => { setSaveError(''); if (note?.isDraft) void saveDraft(); else if (note) void saveSnapshot(note.id) }}>Retry</button></div>}
-      {note ? <>
-        <div className="editor-toolbar"><div className="toolbar-group format-select"><select aria-label="Text style" disabled={isReadOnly} value={editor?.isActive('heading', { level: 1 }) ? 'h1' : editor?.isActive('heading', { level: 2 }) ? 'h2' : editor?.isActive('heading', { level: 3 }) ? 'h3' : 'p'} onChange={e => { const value = e.target.value; if (value === 'p') editor?.chain().focus().setParagraph().run(); else editor?.chain().focus().toggleHeading({ level: Number(value.slice(1)) as 1 | 2 | 3 }).run() }}><option value="p">Paragraph</option><option value="h1">Heading 1</option><option value="h2">Heading 2</option><option value="h3">Heading 3</option></select><ChevronDown size={13} /></div><span className="toolbar-divider" /><div className="toolbar-group">{[[Bold, 'Bold', 'bold'], [Italic, 'Italic', 'italic'], [UnderlineIcon, 'Underline', 'underline'], [Strikethrough, 'Strikethrough', 'strike']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive(key) ? 'selected' : ''}`} onClick={() => { const chain = editor?.chain().focus(); if (key === 'bold') chain?.toggleBold().run(); else if (key === 'italic') chain?.toggleItalic().run(); else if (key === 'underline') chain?.toggleUnderline().run(); else chain?.toggleStrike().run() }}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group">{[[List, 'Bullet list', 'bullet'], [ListOrdered, 'Numbered list', 'ordered']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive(key === 'bullet' ? 'bulletList' : 'orderedList') ? 'selected' : ''}`} onClick={() => editor?.chain().focus()[key === 'bullet' ? 'toggleBulletList' : 'toggleOrderedList']().run()}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group">{[[AlignLeft, 'Align left', 'left'], [AlignCenter, 'Align center', 'center'], [AlignRight, 'Align right', 'right']].map(([Icon, label, value]: any) => <button key={value} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive({ textAlign: value }) ? 'selected' : ''}`} onClick={() => editor?.chain().focus().setTextAlign(value).run()}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group"><label className="color-control" title="Text color"><span>A</span><input aria-label="Text color" type="color" defaultValue="#475569" disabled={isReadOnly} onChange={e => editor?.chain().focus().setColor(e.target.value).run()} /></label><button title="Highlight text" aria-label="Highlight text" disabled={isReadOnly} className={`toolbar-button ${editor?.isActive('highlight') ? 'selected' : ''}`} onClick={() => editor?.chain().focus().toggleHighlight({ color: '#fff1b8' }).run()}><Highlighter size={16} /></button></div><span className="toolbar-divider" /><div className="toolbar-group">{[[Quote, 'Blockquote', 'quote'], [Code2, 'Code block', 'code']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive(key === 'quote' ? 'blockquote' : 'codeBlock') ? 'selected' : ''}`} onClick={() => editor?.chain().focus()[key === 'quote' ? 'toggleBlockquote' : 'toggleCodeBlock']().run()}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group">{[[Link2, 'Insert link', 'link'], [RotateCcw, 'Undo', 'undo'], [Redo2, 'Redo', 'redo']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isViewer || (key === 'undo' && !editor?.can().undo()) || (key === 'redo' && !editor?.can().redo())} className="toolbar-button" onClick={() => { if (key === 'undo') editor?.chain().focus().undo().run(); else if (key === 'redo') editor?.chain().focus().redo().run(); else { const previous = editor?.getAttributes('link').href || ''; const href = window.prompt('Enter a URL', previous); if (href) editor?.chain().focus().setLink({ href }).run(); else if (href === '') editor?.chain().focus().unsetLink().run() } }}><Icon size={16} /></button>)}</div><button className="clear-format" disabled={isReadOnly} onClick={() => editor?.chain().focus().clearNodes().unsetAllMarks().run()}>Clear formatting</button><div className="toolbar-spacer" /><label className="permission-select"><span className="permission-dot" /><select aria-label="Link permission" value={note.lockMode} onChange={e => changePermission(e.target.value as Note['lockMode'])}><option value="editor">Anyone can edit</option><option value="viewer">Anyone can view</option></select><ChevronDown size={13} /></label></div>
-        <section className="document-area"><div className="document"><div className="document-meta"><span className="document-icon"><span /></span><span>NOTE</span><span className="meta-dot">·</span><span>Created {dateLabel(note.createdAt)}</span>{isViewer && <span className="view-only-badge">View only</span>}</div><input className="title-input" aria-label="Note title" value={title} onChange={e => { const value = e.target.value; titleRef.current = value; setTitle(value); editVersion.current += 1; if (currentNote.current) { const active = currentNote.current; if (active.isDraft) { const updated = { ...active, title: value }; currentNote.current = updated; setNote(updated) } else { const available = new Set(reservedSlugs.current); available.delete(active.slug); active.legacySlugs?.forEach(oldSlug => available.delete(oldSlug)); const nextSlug = uniqueSlug(value, available); const updated = { ...active, title: value, slug: nextSlug }; currentNote.current = updated; setNote(updated); if (nextSlug !== slug) navigate(`/note/${nextSlug}`, { replace: true }) } } }} onKeyDown={e => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (note.isDraft) void saveDraft(); else scheduleSave() } }} placeholder="Untitled Note" readOnly={isReadOnly} /><div className="title-underline" /><div className="editor-content-wrap">{editor && <EditorContent editor={editor} />}{!isReadOnly && !editor?.getText() && <div className="editor-placeholder" aria-hidden="true">Start writing something wonderful…</div>}</div><div className="document-footer"><span>{words} {words === 1 ? 'word' : 'words'}</span><span className="footer-dot">·</span><span>{chars} characters</span><span className="footer-spacer" /><span>{note.isDraft ? 'Not saved yet' : savedAt ? `Saved ${savedAt.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : 'Changes save automatically'}</span></div></div></section>
+      {note || loading ? <>
+        <div className="editor-toolbar"><div className="toolbar-group format-select"><select aria-label="Text style" disabled={isReadOnly} value={editor?.isActive('heading', { level: 1 }) ? 'h1' : editor?.isActive('heading', { level: 2 }) ? 'h2' : editor?.isActive('heading', { level: 3 }) ? 'h3' : 'p'} onChange={e => { const value = e.target.value; if (value === 'p') editor?.chain().focus().setParagraph().run(); else editor?.chain().focus().toggleHeading({ level: Number(value.slice(1)) as 1 | 2 | 3 }).run() }}><option value="p">Paragraph</option><option value="h1">Heading 1</option><option value="h2">Heading 2</option><option value="h3">Heading 3</option></select><ChevronDown size={13} /></div><span className="toolbar-divider" /><div className="toolbar-group">{[[Bold, 'Bold', 'bold'], [Italic, 'Italic', 'italic'], [UnderlineIcon, 'Underline', 'underline'], [Strikethrough, 'Strikethrough', 'strike']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive(key) ? 'selected' : ''}`} onClick={() => { const chain = editor?.chain().focus(); if (key === 'bold') chain?.toggleBold().run(); else if (key === 'italic') chain?.toggleItalic().run(); else if (key === 'underline') chain?.toggleUnderline().run(); else chain?.toggleStrike().run() }}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group">{[[List, 'Bullet list', 'bullet'], [ListOrdered, 'Numbered list', 'ordered']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive(key === 'bullet' ? 'bulletList' : 'orderedList') ? 'selected' : ''}`} onClick={() => editor?.chain().focus()[key === 'bullet' ? 'toggleBulletList' : 'toggleOrderedList']().run()}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group">{[[AlignLeft, 'Align left', 'left'], [AlignCenter, 'Align center', 'center'], [AlignRight, 'Align right', 'right']].map(([Icon, label, value]: any) => <button key={value} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive({ textAlign: value }) ? 'selected' : ''}`} onClick={() => editor?.chain().focus().setTextAlign(value).run()}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group"><label className="color-control" title="Text color"><span>A</span><input aria-label="Text color" type="color" defaultValue="#475569" disabled={isReadOnly} onChange={e => editor?.chain().focus().setColor(e.target.value).run()} /></label><button title="Highlight text" aria-label="Highlight text" disabled={isReadOnly} className={`toolbar-button ${editor?.isActive('highlight') ? 'selected' : ''}`} onClick={() => editor?.chain().focus().toggleHighlight({ color: '#fff1b8' }).run()}><Highlighter size={16} /></button></div><span className="toolbar-divider" /><div className="toolbar-group">{[[Quote, 'Blockquote', 'quote'], [Code2, 'Code block', 'code']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isReadOnly} className={`toolbar-button ${editor?.isActive(key === 'quote' ? 'blockquote' : 'codeBlock') ? 'selected' : ''}`} onClick={() => editor?.chain().focus()[key === 'quote' ? 'toggleBlockquote' : 'toggleCodeBlock']().run()}><Icon size={16} /></button>)}</div><span className="toolbar-divider" /><div className="toolbar-group">{[[Link2, 'Insert link', 'link'], [RotateCcw, 'Undo', 'undo'], [Redo2, 'Redo', 'redo']].map(([Icon, label, key]: any) => <button key={key} title={label} aria-label={label} disabled={isViewer || (key === 'undo' && !editor?.can().undo()) || (key === 'redo' && !editor?.can().redo())} className="toolbar-button" onClick={() => { if (key === 'undo') editor?.chain().focus().undo().run(); else if (key === 'redo') editor?.chain().focus().redo().run(); else { const previous = editor?.getAttributes('link').href || ''; const href = window.prompt('Enter a URL', previous); if (href) editor?.chain().focus().setLink({ href }).run(); else if (href === '') editor?.chain().focus().unsetLink().run() } }}><Icon size={16} /></button>)}</div><button className="clear-format" disabled={isReadOnly} onClick={() => editor?.chain().focus().clearNodes().unsetAllMarks().run()}>Clear formatting</button><div className="toolbar-spacer" /><label className="permission-select"><span className="permission-dot" /><select aria-label="Link permission" value={note?.lockMode ?? 'editor'} disabled={!note || loading} onChange={e => changePermission(e.target.value as Note['lockMode'])}><option value="editor">Anyone can edit</option><option value="viewer">Anyone can view</option></select><ChevronDown size={13} /></label></div>
+        <section className="document-area">{loading && <NoteEditorSkeleton />}<div className="document" style={loading ? { visibility: 'hidden' } : undefined}><div className="document-meta"><span className="document-icon"><span /></span><span>NOTE</span><span className="meta-dot">·</span><span>Created {dateLabel(note?.createdAt)}</span>{isViewer && <span className="view-only-badge">View only</span>}</div><input className="title-input" aria-label="Note title" value={title} onChange={e => { const value = e.target.value; titleRef.current = value; setTitle(value); editVersion.current += 1; const active = currentNote.current; if (!active) return; if (active.isDraft) { const updated = { ...active, title: value }; currentNote.current = updated; setNote(updated); return } const available = new Set(reservedSlugs.current); available.delete(active.slug); active.legacySlugs?.forEach(oldSlug => available.delete(oldSlug)); const updated = { ...active, title: value, slug: uniqueSlug(value, available) }; currentNote.current = updated; setNote(updated); scheduleSave() }} onKeyDown={e => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (note?.isDraft) void saveDraft(); else flushPendingSave() } }} placeholder="Untitled Note" readOnly={isReadOnly} /><div className="title-underline" /><div className="editor-content-wrap">{editor && <EditorContent editor={editor} />}{!isReadOnly && !editor?.getText() && <div className="editor-placeholder" aria-hidden="true">Start writing something wonderful…</div>}</div><div className="document-footer"><span>{words} {words === 1 ? 'word' : 'words'}</span><span className="footer-dot">·</span><span>{chars} characters</span><span className="footer-spacer" /><span>{note?.isDraft ? 'Not saved yet' : savedAt ? `Saved ${savedAt.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' })}` : 'Changes save automatically'}</span></div></div></section>
       </> : <section className="welcome-area"><div className="welcome-card"><span className="welcome-spark"><Sparkles size={22} /></span><p className="eyebrow">A QUIET PLACE TO THINK</p><h1>Make room for<br /><em>your thoughts.</em></h1><p className="welcome-copy">A little space to gather your ideas, make sense of things, and share what matters.</p><button className="primary-button" onClick={createNote} disabled={saving || sharePreparing}><FilePlus2 size={17} /> Create your first note</button><span className="welcome-footnote">No sign-up. Just start writing.</span></div><div className="welcome-decoration" aria-hidden="true"><span className="deco-line line-one"/><span className="deco-line line-two"/><span className="deco-line line-three"/><span className="deco-dot dot-one"/><span className="deco-dot dot-two"/></div></section>}
       <footer className="app-footer"><span>Made for the things you don&apos;t want to forget.</span><span>Padzee <span className="brand-period">·</span> Your own little corner</span></footer>
     </main>

@@ -93,6 +93,14 @@
 .status-dot, .permission-dot { width: 7px; height: 7px; border-radius: 50%; background: #6d9673; display: inline-block; }
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.note-skeleton { position: absolute; inset: 0; z-index: 1; background: var(--background); }
+.note-skeleton-body { width: min(690px, 100%); margin: 0 auto; padding: 32px 7px 18px; display: flex; flex-direction: column; gap: 14px; animation: skeleton-pulse 1.6s ease-in-out infinite; }
+.note-skeleton-bar { display: block; height: 14px; border-radius: 6px; background: var(--muted); }
+.note-skeleton-bar.is-title { width: 58%; height: 34px; margin: 16px 0 6px; }
+.note-skeleton-bar.is-medium { width: 84%; }
+.note-skeleton-bar.is-short { width: 62%; }
+@keyframes skeleton-pulse { 50% { opacity: .5; } }
+@media (prefers-reduced-motion: reduce) { .note-skeleton-body { animation: none; } }
 .top-divider { width: 1px; height: 18px; background: var(--border); }
 .icon-button { border: 0; background: transparent; display: inline-grid; place-items: center; color: #85877f; border-radius: 6px; width: 30px; height: 30px; transition: background .15s, color .15s; }
 .icon-button svg { width: 16px; height: 16px; }
@@ -130,7 +138,7 @@
 .permission-select select { appearance: none; border: 0; outline: 0; background: transparent; color: inherit; font-size: 10px; cursor: pointer; }
 .permission-select option { color: #292923; }
 .permission-dot { width: 6px; height: 6px; flex-shrink: 0; }
-.document-area { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 22px 24px 28px; scrollbar-width: thin; }
+.document-area { position: relative; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 22px 24px 28px; scrollbar-width: thin; }
 .document { width: min(690px, 100%); min-height: 100%; margin: 0 auto; padding: 8px 7px 18px; display: flex; flex-direction: column; }
 .document-meta { display: flex; align-items: center; gap: 8px; color: #96978e; font-size: 10px; letter-spacing: .25px; }
 .document-icon { width: 21px; height: 23px; border: 1px solid #dadcd4; border-radius: 5px; display: grid; place-items: center; }
